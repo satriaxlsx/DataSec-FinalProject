@@ -1,32 +1,120 @@
+
 package handler
 
 import (
+	"errors"
 	"net/http"
+	"strings"
+	"sync"
+	"time"
 
+	"onprem_release/internal/auth"
 	"onprem_release/internal/httpx"
+	"onprem_release/internal/model"
+	"onprem_release/internal/store"
 )
 
-// TASK A1 — login.
-//
-// POST /api/v1/login   {"username": "...", "password": "..."}
-//
-//  1. Read the body (httpx.DecodeJSON); a missing field -> 400.
-//  2. Tell the audit middleware which username was attempted:
-//       if info := model.AuditInfoFromContext(r.Context()); info != nil { info.Username = ... }
-//  3. LOCKOUT: after 5 failed attempts in a row for a username, answer 429 for the next
-//     15 minutes for that username, even with the correct password. A successful
-//     login resets the counter. Check the lockout BEFORE checking the password.
-//     A package-level variable is enough, for example:
-//       var (mu sync.Mutex; fails = map[string]int{}; lockedUntil = map[string]time.Time{})
-//     (the mutex is needed because every request runs in its own goroutine).
-//     Count failures for unknown usernames too, otherwise 429 tells which names exist.
-//  4. Find the user (h.Store.GetUserByUsername; store.ErrNotFound means unknown user).
-//     An unknown user and a wrong password must give the SAME answer: 401
-//     {"error": "invalid credentials"}, and should take about the same time
-//     (hint: still run auth.CheckPassword against a dummy hash when the user does not exist).
-//  5. On success: auth.GenerateToken(user, h.Cfg.JWTTTL), set info.UserID, answer 200 {"token": "..."}.
-// Server errors: httpx.ServerError. Never put a password or a token in a log.
-// Check: make run, then make check-api (the login, lockout and audit lines).
+const (
+	maxLoginFailures = 5
+	lockoutDuration  = 15 * time.Minute
+
+	// Hash bcrypt dummy untuk menjaga proses pemeriksaan password
+	// tetap berjalan ketika username tidak ditemukan.
+	dummyPasswordHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+)
+
+var (
+	loginMu      sync.Mutex
+	loginFails   = make(map[string]int)
+	lockedUntil  = make(map[string]time.Time)
+)
+
 func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
-	httpx.NotImplemented(w, "task A1: Login")
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.Error(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	if strings.TrimSpace(req.Username) == "" || req.Password == "" {
+		httpx.Error(w, http.StatusBadRequest, "username and password are required")
+		return
+	}
+
+	username := req.Username
+
+	// Berikan username percobaan kepada audit middleware.
+	if info := model.AuditInfoFromContext(r.Context()); info != nil {
+		info.Username = username
+	}
+
+	// Periksa lockout sebelum memeriksa password.
+	loginMu.Lock()
+	until, isLocked := lockedUntil[username]
+
+	if isLocked && time.Now().Before(until) {
+		loginMu.Unlock()
+		httpx.Error(w, http.StatusTooManyRequests, "account temporarily locked")
+		return
+	}
+
+	if isLocked {
+		delete(lockedUntil, username)
+		delete(loginFails, username)
+	}
+	loginMu.Unlock()
+
+	// Cari user berdasarkan username.
+	user, err := h.Store.GetUserByUsername(r.Context(), username)
+
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		httpx.ServerError(w, err)
+		return
+	}
+
+	// Selalu jalankan pemeriksaan bcrypt, termasuk untuk username
+	// yang tidak ditemukan.
+	passwordHash := dummyPasswordHash
+	if user != nil {
+		passwordHash = user.PasswordHash
+	}
+
+	passwordOK := auth.CheckPassword(req.Password, passwordHash)
+
+	if user == nil || !passwordOK {
+		loginMu.Lock()
+		loginFails[username]++
+
+		if loginFails[username] >= maxLoginFailures {
+			lockedUntil[username] = time.Now().Add(lockoutDuration)
+		}
+		loginMu.Unlock()
+
+		httpx.Error(w, http.StatusUnauthorized, "invalid credentials")
+		return
+	}
+
+	// Login berhasil: reset jumlah kegagalan.
+	loginMu.Lock()
+	delete(loginFails, username)
+	delete(lockedUntil, username)
+	loginMu.Unlock()
+
+	token, err := auth.GenerateToken(user, h.Cfg.JWTTTL)
+	if err != nil {
+		httpx.ServerError(w, err)
+		return
+	}
+
+	if info := model.AuditInfoFromContext(r.Context()); info != nil {
+		info.UserID = &user.ID
+	}
+
+	httpx.JSON(w, http.StatusOK, map[string]string{
+		"token": token,
+	})
 }
